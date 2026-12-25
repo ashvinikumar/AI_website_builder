@@ -1,4 +1,7 @@
 import 'dotenv/config';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
@@ -12,23 +15,51 @@ import { stripeWebhook } from './controllers/userController.js';
 
 const app = express();
 const PORT = process.env.PORT || 4000;
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const clientDist = path.resolve(__dirname, '../client/dist');
+
+// Trust reverse proxies (Nginx / AWS ALB) so req.secure & X-Forwarded-Proto work accurately.
+app.set('trust proxy', 1);
+
 const allowedOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
   .split(',')
-  .map((o) => o.trim());
+  .map((o) => o.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
 
-app.use(cors({ origin: allowedOrigins, credentials: true }));
+app.use((req, res, next) => {
+  cors({
+    origin: (origin, cb) => {
+      if (!origin) return cb(null, true);
+      const clean = origin.replace(/\/+$/, '');
+      const selfOrigin = `${req.protocol}://${req.get('host')}`;
+      if (clean === selfOrigin || allowedOrigins.includes(clean)) return cb(null, true);
+      return cb(new Error(`Origin ${origin} not allowed by CORS`));
+    },
+    credentials: true,
+  })(req, res, next);
+});
 // Stripe webhook requires the raw unparsed body to verify signatures.
 app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), stripeWebhook);
 app.use(express.json({ limit: '10mb' }));
 app.use(cookieParser());
 
-app.get('/', (req, res) => res.send('AI Website Builder API is running 🚀'));
 app.get('/api/health', (req, res) => res.json({ ok: true }));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/projects', projectRoutes);
 app.use('/api/user', userRoutes);
 app.use('/api/community', communityRoutes);
+
+// In production, if client/dist exists, serve the built React SPA directly as fallback.
+if (process.env.NODE_ENV === 'production' && fs.existsSync(path.join(clientDist, 'index.html'))) {
+  app.use(express.static(clientDist));
+  app.get('{*splat}', (req, res, next) => {
+    if (req.path.startsWith('/api/')) return next();
+    res.sendFile(path.join(clientDist, 'index.html'));
+  });
+} else {
+  app.get('/', (req, res) => res.send('AI Website Builder API is running 🚀'));
+}
 
 app.use((req, res) => res.status(404).json({ message: 'Route not found' }));
 
